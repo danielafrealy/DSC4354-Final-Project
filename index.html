@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>DSC 4354 Face Login Prototype</title>
+<script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1/dist/face-api.js"></script>
+<style>
+  body { font-family: sans-serif; max-width: 760px; margin: 20px auto; padding: 0 10px; }
+  section { border: 1px solid #ccc; padding: 10px 14px; margin: 14px 0; }
+  img, video { max-width: 220px; display: block; margin: 8px 0; }
+  .ok { color: green; font-weight: bold; } .bad { color: red; font-weight: bold; }
+</style>
+</head>
+<body>
+<h1>Face Login Prototype</h1>
+<p id="status">Loading models...</p>
+<p>Fake threshold (reject if AI/deepfake probability &gt;= this):
+  <input id="th" type="number" min="0.05" max="0.99" step="0.05" value="0.5"></p>
+
+<section>
+  <h2>1. Enroll</h2>
+  Name <input id="eName">
+  <p>Face photo <input id="eFile" type="file" accept="image/*"></p>
+  <button id="eBtn">Enroll</button>
+  <img id="eImg"><pre id="eOut"></pre>
+</section>
+
+<section>
+  <h2>2. Login</h2>
+  Name <input id="lName">
+  <p>Face photo <input id="lFile" type="file" accept="image/*">
+    <button id="lBtn">Login with photo</button></p>
+  <p>or <button id="lCam">Login with webcam + liveness (blink 2 times)</button></p>
+  <video id="video" autoplay muted playsinline hidden></video>
+  <img id="lImg"><pre id="lOut"></pre>
+</section>
+
+<script type="module">
+import { pipeline, RawImage, env } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3';
+
+// Verification: same dlib ResNet-34 face model as verification_model/ (face_recognition), tolerance 0.6
+// Detection: team model prithivMLmods/Deep-Fake-Detector-v2-Model from detection_model/,
+//            converted for the browser by tools/convert_detector.py (GitHub Action)
+const TOLERANCE = 0.6;
+const FACE_MODELS = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1/model/';
+// Where the converted detector lives:
+//   '' = in this site's models/ folder (GitHub Pages + GitHub Action)
+//   'your-hf-username/deep-fake-detector-v2-onnx' = on Hugging Face (Netlify or any host)
+const DETECTOR_REPO = '';
+const DETECTOR = DETECTOR_REPO || 'deep-fake-detector-v2';
+const $ = id => document.getElementById(id);
+const threshold = () => parseFloat($('th').value) || 0.5;
+let detector, loadError = '';
+
+// ---------- load models (in the background; the buttons work right away) ----------
+async function loadModels() {
+  for (const net of ['ssdMobilenetv1', 'tinyFaceDetector', 'faceLandmark68Net', 'faceRecognitionNet'])
+    await faceapi.nets[net].loadFromUri(FACE_MODELS);
+  $('status').textContent = 'Face models loaded. Downloading deepfake detector (first visit only)...';
+  env.localModelPath = './models/';
+  env.allowLocalModels = !DETECTOR_REPO;   // load the converted team model from this site...
+  env.allowRemoteModels = !!DETECTOR_REPO; // ...or from Hugging Face
+  const res = await fetch(DETECTOR_REPO
+    ? `${env.remoteHost}${DETECTOR_REPO}/resolve/main/detector.json`
+    : `./models/${DETECTOR}/detector.json`);
+  if (!res.ok) throw new Error(DETECTOR_REPO
+    ? `the deepfake model was not found on Hugging Face at ${DETECTOR_REPO}. Run ` +
+      `"python tools/convert_detector.py --upload ${DETECTOR_REPO}" and make the repo public.`
+    : 'the deepfake model was not found on this site. It is built by the GitHub Action: push to ' +
+      'main with Settings -> Pages -> Source set to "GitHub Actions". To test on your own ' +
+      'computer, run "python tools/convert_detector.py" first.');
+  const info = await res.json();
+  detector = await pipeline('image-classification', DETECTOR, {
+    dtype: info.dtype,
+    progress_callback: p => {
+      if (p.status === 'progress' && p.file.endsWith('.onnx'))
+        $('status').textContent = `Downloading deepfake detector: ${Math.round(p.progress)}% ` +
+          '(first visit only, please wait)...';
+    },
+  });
+  $('status').textContent = 'Ready. Verification: dlib ResNet-34 (verification_model). ' +
+    `Detection: prithivMLmods/Deep-Fake-Detector-v2-Model (detection_model, ${info.dtype}).`;
+}
+loadModels().catch(e => {
+  loadError = e.message;
+  $('status').textContent = 'Model loading failed: ' + e.message;
+});
+
+// ---------- helpers ----------
+function loadImage(file) {
+  return new Promise((ok, fail) => {
+    const img = new Image();
+    img.onload = () => ok(img);
+    img.onerror = () => fail(new Error('Could not read image'));
+    img.src = URL.createObjectURL(file);
+  });
+}
+
+function toCanvas(src, w, h, maxSide = 1280) {   // shrink big photos
+  const s = Math.min(1, maxSide / Math.max(w, h));
+  const c = document.createElement('canvas');
+  c.width = Math.round(w * s); c.height = Math.round(h * s);
+  c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
+  return c;
+}
+
+async function findFaces(canvas) {
+  const opts = new faceapi.SsdMobilenetv1Options({ minConfidence: 0.3 });
+  let faces = await faceapi.detectAllFaces(canvas, opts).withFaceLandmarks().withFaceDescriptors();
+  if (faces.length === 0 && faceapi.tf.getBackend() !== 'cpu') {
+    await faceapi.tf.setBackend('cpu');       // some browsers find no faces in WebGL mode
+    await faceapi.tf.ready();
+    faces = await faceapi.detectAllFaces(canvas, opts).withFaceLandmarks().withFaceDescriptors();
+  }
+  return faces;
+}
+
+// Crop the face with a 20% margin, 224x224 (same as detection_model/preprocessing/face_crop.py)
+function cropFace(canvas, box) {
+  const m = 0.2 * Math.max(box.width, box.height);
+  const x = Math.max(0, box.x - m), y = Math.max(0, box.y - m);
+  const w = Math.min(canvas.width, box.x + box.width + m) - x;
+  const h = Math.min(canvas.height, box.y + box.height + m) - y;
+  const c = document.createElement('canvas');
+  c.width = c.height = 224;
+  c.getContext('2d').drawImage(canvas, x, y, w, h, 0, 0, 224, 224);
+  return c;
+}
+
+// Models still loading? Tell the user instead of doing nothing.
+function notReady(out) {
+  if (detector) return false;
+  out.textContent = loadError ? 'Models could not load: ' + loadError
+                              : 'Models are still loading (see the top of the page). Try again in a moment.';
+  return true;
+}
+
+// Runs both models on a canvas: { descriptor, fake }
+async function analyze(canvas) {
+  const faces = await findFaces(canvas);
+  if (faces.length === 0) throw new Error('No face found in the image.');
+  const face = faces.reduce((a, b) => (a.detection.box.area > b.detection.box.area ? a : b));
+  const blob = await new Promise(r => cropFace(canvas, face.detection.box).toBlob(r, 'image/png'));
+  const out = await detector(await RawImage.fromBlob(blob));
+  const fake = out.find(r => /fake/i.test(r.label))?.score ?? 0;
+  return { descriptor: Array.from(face.descriptor), fake };
+}
+
+const users = () => JSON.parse(localStorage.getItem('users') || '{}');
+
+// ---------- 1. enroll ----------
+$('eBtn').onclick = async () => {
+  const name = $('eName').value.trim().toLowerCase(), out = $('eOut');
+  const file = $('eFile').files[0];
+  if (!name || !file) return out.textContent = 'Enter a name and choose a photo.';
+  if (notReady(out)) return;
+  out.textContent = 'Processing...';
+  try {
+    const img = await loadImage(file);
+    $('eImg').src = img.src;
+    const r = await analyze(toCanvas(img, img.naturalWidth, img.naturalHeight));
+    const msg = `AI/deepfake probability: ${r.fake.toFixed(3)} (reject if >= ${threshold()})\n\n`;
+    if (r.fake >= threshold())
+      return out.textContent = msg + 'ENROLLMENT REJECTED: photo looks AI-generated / deepfake.';
+    const all = users();
+    all[name] = r.descriptor;
+    localStorage.setItem('users', JSON.stringify(all));
+    out.textContent = msg + `ENROLLED "${name}".`;
+  } catch (e) { out.textContent = 'Error: ' + e.message; }
+};
+
+// ---------- 2. login ----------
+async function login(canvas, liveness) {
+  const name = $('lName').value.trim().toLowerCase(), out = $('lOut');
+  try {
+    const r = await analyze(canvas);
+    const dist = faceapi.euclideanDistance(users()[name], r.descriptor);
+    const match = dist <= TOLERANCE, real = r.fake < threshold();
+    const live = !liveness.startsWith('failed');
+    out.innerHTML =
+      `Verification distance: ${dist.toFixed(3)} (match if <= ${TOLERANCE}) -> ${match ? 'MATCH' : 'NO MATCH'}\n` +
+      `Similarity (1 - distance): ${(1 - dist).toFixed(3)}\n` +
+      `AI/deepfake probability: ${r.fake.toFixed(3)} (reject if >= ${threshold()}) -> ${real ? 'REAL' : 'FAKE'}\n` +
+      `Liveness: ${liveness}\n\n` +
+      (match && real && live ? '<span class="ok">ACCESS GRANTED</span>'
+                             : '<span class="bad">ACCESS DENIED</span>');
+  } catch (e) {
+    out.innerHTML = '<span class="bad">ACCESS DENIED</span>';
+  }
+}
+
+function checkUser() {
+  const name = $('lName').value.trim().toLowerCase();
+  if (!name) { $('lOut').textContent = 'Enter your name.'; return false; }
+  if (!users()[name]) { $('lOut').textContent = `"${name}" is not enrolled. Enroll first.`; return false; }
+  return !notReady($('lOut'));
+}
+
+$('lBtn').onclick = async () => {
+  const file = $('lFile').files[0];
+  if (!checkUser()) return;
+  if (!file) return $('lOut').textContent = 'Choose a photo.';
+  $('lOut').textContent = 'Processing...';
+  try {
+    const img = await loadImage(file);
+    $('lImg').src = img.src;
+    await login(toCanvas(img, img.naturalWidth, img.naturalHeight), 'not tested');
+  } catch (e) { $('lOut').textContent = 'Error: ' + e.message; }
+};
+
+// ---------- liveness: blink 2 times in front of the webcam ----------
+const dist2 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const ear = e => (dist2(e[1], e[5]) + dist2(e[2], e[4])) / (2 * dist2(e[0], e[3]));  // eye aspect ratio
+
+$('lCam').onclick = async () => {
+  if (!checkUser()) return;
+  const video = $('video'), out = $('lOut');
+  out.textContent = 'Starting camera...';
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: true });
+    video.srcObject = stream; video.hidden = false;
+    await video.play();
+    while (!video.videoWidth) await new Promise(r => setTimeout(r, 50));
+  } catch (e) { return out.textContent = 'Camera not available: ' + e.message; }
+
+  let blinks = 0, closed = false, open = 0;
+  const end = Date.now() + 15000;
+  while (blinks < 2 && Date.now() < end) {
+    const f = await faceapi.detectSingleFace(video, new faceapi.TinyFaceDetectorOptions())
+      .withFaceLandmarks();
+    if (f) {
+      const e = (ear(f.landmarks.getLeftEye()) + ear(f.landmarks.getRightEye())) / 2;
+      open = Math.max(open * 0.995, e);                 // eyes-open baseline
+      if (!closed && e < 0.75 * open) closed = true;    // eyes closed
+      else if (closed && e > 0.9 * open) { closed = false; blinks++; }  // reopened = 1 blink
+    }
+    out.textContent = `Liveness check: blink 2 times. Blinks: ${blinks}/2. ` +
+      `Time left: ${Math.ceil((end - Date.now()) / 1000)}s ${f ? '' : '(no face seen)'}`;
+    await new Promise(r => setTimeout(r, 50));
+  }
+  const frame = toCanvas(video, video.videoWidth, video.videoHeight);
+  stream.getTracks().forEach(t => t.stop());
+  video.hidden = true;
+  $('lImg').src = frame.toDataURL('image/jpeg');
+  out.textContent = 'Processing...';
+  await login(frame, blinks >= 2 ? 'passed (2 blinks)' : `failed (${blinks} blinks)`);
+};
+</script>
+</body>
+</html>
